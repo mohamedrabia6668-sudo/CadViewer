@@ -21,6 +21,7 @@ class Tf(val a: Double, val b: Double, val c: Double, val d: Double, val e: Doub
 }
 
 object Dxf {
+    val skipped = LinkedHashMap<String, Int>()
     private class Rec(val type: String, val d: List<Pair<Int, String>>) {
         fun s(code: Int) = d.firstOrNull { it.first == code }?.second
         fun n(code: Int, def: Double = 0.0) = s(code)?.toDoubleOrNull() ?: def
@@ -29,6 +30,7 @@ object Dxf {
     private class Blk(val base: Pair<Double, Double>, val recs: List<Rec>)
 
     fun parse(text: String): List<Ent> {
+        skipped.clear()
         val l = text.lines()
         val pairs = ArrayList<Pair<Int, String>>()
         var i = 0
@@ -128,7 +130,17 @@ object Dxf {
             val pts = xs.zip(ys)
             if (pts.size > 1) listOf(Poly(pts, (r.n(70).toInt() and 1) == 1, layer)) else emptyList()
         }
-        else -> emptyList()
+        "SOLID", "TRACE", "3DFACE" -> {
+            val pts = (0..3).mapNotNull { k -> if (r.s(10 + k) != null) r.n(10 + k) to r.n(20 + k) else null }
+            val ordered = if (r.type == "3DFACE" || pts.size < 4) pts else listOf(pts[0], pts[1], pts[3], pts[2])
+            if (ordered.size > 2) listOf(Poly(ordered, true, layer)) else emptyList()
+        }
+        "LEADER" -> {
+            val xs = r.all(10).map { it.toDoubleOrNull() ?: 0.0 }; val ys = r.all(20).map { it.toDoubleOrNull() ?: 0.0 }
+            if (xs.size > 1) listOf(Poly(xs.zip(ys), false, layer)) else emptyList()
+        }
+        "SEQEND", "VERTEX", "ATTRIB", "ATTDEF" -> emptyList()
+        else -> { skipped[r.type] = (skipped[r.type] ?: 0) + 1; emptyList() }
     }
 
     private fun clean(s: String) = s.replace("\\P", " ").replace(Regex("\\\\[A-Za-z][^;\\\\]*;"), "")
@@ -217,7 +229,8 @@ class MainActivity : ComponentActivity() {
                 } else {
                     try {
                         cad.load(Dxf.parse(String(bytes)))
-                        status.text = "تم تحميل ${cad.ents.size} عنصر"
+                        val sk = Dxf.skipped.entries.joinToString("، ") { "${it.key}×${it.value}" }
+                        status.text = "تم تحميل ${cad.ents.size} عنصر" + (if (sk.isNotEmpty()) "  •  متجاهَل: $sk" else "")
                     } catch (e: Exception) { status.text = "خطأ في قراءة الملف: ${e.message}" }
                 }
             }
@@ -252,7 +265,12 @@ class MainActivity : ComponentActivity() {
         val names = mapOf(Tool.PAN to "تحريك", Tool.LINE to "خط", Tool.CIRCLE to "دائرة", Tool.RECT to "مستطيل", Tool.MEASURE to "قياس", Tool.ERASE to "مسح")
         names.forEach { (t, n) -> toolBtns[t] = btn(n) { select(t) } }
         val tools = row(*toolBtns.values.toTypedArray())
-        val actions = row(btn("ملاءمة") { cad.fit() }, btn("تراجع") { cad.undo() }, btn("الطبقات") { layersDialog() }, btn("طبقة جديدة") { newLayer() })
+        val blue = Color.rgb(120, 170, 255); val grey = Color.rgb(225, 225, 225)
+        val orthoBtn = btn("أورثو") {}
+        orthoBtn.setOnClickListener { cad.ortho = !cad.ortho; orthoBtn.setBackgroundColor(if (cad.ortho) blue else grey); status.text = if (cad.ortho) "أورثو شغال: خط أفقي أو رأسي فقط" else "أورثو متوقف" }
+        val dimsBtn = btn("الأبعاد") {}
+        dimsBtn.setOnClickListener { cad.showDims = !cad.showDims; dimsBtn.setBackgroundColor(if (cad.showDims) blue else grey) }
+        val actions = row(btn("ملاءمة") { cad.fit() }, btn("تراجع") { cad.undo() }, btn("الطبقات") { layersDialog() }, orthoBtn, dimsBtn)
 
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -274,10 +292,10 @@ class MainActivity : ComponentActivity() {
 
     private fun layersDialog() {
         val names = cad.layers().toTypedArray()
-        if (names.isEmpty()) return toast("مفيش طبقات")
         val on = BooleanArray(names.size) { names[it] !in cad.hidden }
-        AlertDialog.Builder(this).setTitle("الطبقات")
+        AlertDialog.Builder(this).setTitle("الطبقات (الحالية: ${cad.currentLayer})")
             .setMultiChoiceItems(names, on) { _, i, c -> if (c) cad.hidden.remove(names[i]) else cad.hidden.add(names[i]); cad.invalidate() }
+            .setNeutralButton("طبقة جديدة") { _, _ -> newLayer() }
             .setPositiveButton("تمام", null).show()
     }
 
