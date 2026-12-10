@@ -7,6 +7,7 @@ import android.os.Bundle
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.*
+import java.util.Locale
 import android.view.View
 import android.text.InputType
 import androidx.activity.OnBackPressedCallback
@@ -281,6 +282,8 @@ class MainActivity : ComponentActivity() {
         view3d = Cad3DView(this)
         status = TextView(this).apply { setTextColor(Color.WHITE); setBackgroundColor(Color.DKGRAY); setPadding(16, 10, 16, 10); text = "جديد أو افتح ملف DXF" }
         cad.onInfo = { status.text = it }
+        cad.onAskWall = { askWall(it) }
+        cad.onAskOpening = { askOpening(it) }
 
         val top = row(btn("جديد") { newDoc() }, btn("فتح") { openDoc.launch(arrayOf("*/*")) },
             btn("حفظ DXF") { saveDoc.launch("drawing.dxf") }, btn("أبعاد المبنى") { settingsDialog() })
@@ -373,6 +376,66 @@ class MainActivity : ComponentActivity() {
             .setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("حفظ للجديد") { _, _ -> apply(false) }
             .setNeutralButton("حفظ وتطبيق على الكل") { _, _ -> apply(true) }
+            .setNegativeButton("إلغاء", null).show()
+    }
+
+    private var lastLen = 400.0
+    private var lastAng = 0.0
+
+    private fun fmt(d: Double) = if (d % 1.0 == 0.0) d.toLong().toString() else String.format(Locale.US, "%.2f", d)
+
+    private fun numEt(v: Double, signed: Boolean = false) = EditText(this).apply {
+        inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or (if (signed) InputType.TYPE_NUMBER_FLAG_SIGNED else 0)
+        setText(fmt(v)); setSelectAllOnFocus(true)
+    }
+
+    private fun label(t: String) = TextView(this).apply { text = t; setPadding(0, 14, 0, 0) }
+
+    private fun askWall(start: Pair<Double, Double>) {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 16, 40, 8) }
+        val lenEt = numEt(lastLen); val angEt = numEt(lastAng, true)
+        box.addView(label("نقطة البداية: X=${fmt(start.first)}  Y=${fmt(start.second)}"))
+        box.addView(label("الطول")); box.addView(lenEt)
+        box.addView(label("الاتجاه بالدرجات (0 = يمين، 90 = فوق، 180 = شمال، 270 = تحت)")); box.addView(angEt)
+        val dirs = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf("→" to 0.0, "↑" to 90.0, "←" to 180.0, "↓" to 270.0).forEach { (t, a) ->
+            dirs.addView(Button(this).apply {
+                text = t; setOnClickListener { angEt.setText(fmt(a)) }
+                layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+            })
+        }
+        box.addView(dirs)
+        fun go(cont: Boolean) {
+            val len = lenEt.text.toString().toDoubleOrNull(); val ang = angEt.text.toString().toDoubleOrNull() ?: 0.0
+            if (len == null || len <= 0) { toast("اكتب طول صحيح"); askWall(start); return }
+            lastLen = len; lastAng = ang
+            status.text = cad.addWallPolar(len, ang)
+            if (cont) cad.anchor?.let { askWall(it) } else cad.clearAnchor()
+        }
+        AlertDialog.Builder(this).setTitle("حائط بالمقاس").setView(box)
+            .setPositiveButton("ارسم وكمّل") { _, _ -> go(true) }
+            .setNeutralButton("ارسم بس") { _, _ -> go(false) }
+            .setNegativeButton("إلغاء") { _, _ -> cad.clearAnchor() }
+            .setOnCancelListener { cad.clearAnchor() }.show()
+    }
+
+    private fun askOpening(r: OpenReq) {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(40, 16, 40, 8) }
+        val wEt = numEt(r.w); val hEt = numEt(r.h); val sEt = numEt(r.sill); val pEt = numEt(r.pos)
+        box.addView(label("طول الحائط = ${fmt(r.wallLen)}  •  ارتفاعه = ${fmt(r.wallH)}"))
+        box.addView(label("العرض")); box.addView(wEt)
+        box.addView(label("الارتفاع")); box.addView(hEt)
+        if (!r.door) { box.addView(label("ارتفاع حافة الشباك عن الأرض")); box.addView(sEt) }
+        box.addView(label("مركز الفتحة يبعد عن بداية الحائط")); box.addView(pEt)
+        AlertDialog.Builder(this).setTitle(if (r.door) "مقاس الباب" else "مقاس الشباك")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("تمام") { _, _ ->
+                val w = wEt.text.toString().toDoubleOrNull(); val h = hEt.text.toString().toDoubleOrNull()
+                val s = if (r.door) 0.0 else (sEt.text.toString().toDoubleOrNull() ?: 0.0)
+                val p = pEt.text.toString().toDoubleOrNull() ?: r.pos
+                if (w == null || h == null || w <= 0 || h <= 0) toast("اكتب مقاسات صحيحة")
+                else status.text = cad.addOpening(r.wallId, p, w, h, s, r.door)
+            }
             .setNegativeButton("إلغاء", null).show()
     }
 

@@ -61,6 +61,9 @@ fun openingCorners(w: Wall, o: Opening): List<Pair<Double, Double>> {
     return listOf(cx - hx + nx to cy - hy + ny, cx + hx + nx to cy + hy + ny, cx + hx - nx to cy + hy - ny, cx - hx - nx to cy - hy - ny)
 }
 
+class OpenReq(val wallId: Int, val wallLen: Double, val wallH: Double, val pos: Double,
+              val door: Boolean, val w: Double, val h: Double, val sill: Double)
+
 // ---------------- 2D view ----------------
 class CadView(ctx: Context) : View(ctx) {
     var ents = mutableListOf<Ent>()
@@ -72,6 +75,10 @@ class CadView(ctx: Context) : View(ctx) {
     var showDims = false
         set(v) { field = v; invalidate() }
 
+    var anchor: Pair<Double, Double>? = null
+    var onAskWall: ((Pair<Double, Double>) -> Unit)? = null
+    var onAskOpening: ((OpenReq) -> Unit)? = null
+
     private var dragStart: Pair<Double, Double>? = null
     private var dragCur: Pair<Double, Double>? = null
     private var meas: Pair<Pair<Double, Double>, Pair<Double, Double>>? = null
@@ -80,7 +87,7 @@ class CadView(ctx: Context) : View(ctx) {
     private var multi = false
 
     var tool = Tool.PAN
-        set(v) { field = v; dragStart = null; dragCur = null; meas = null; selected = null; onInfo(hint(v)); invalidate() }
+        set(v) { field = v; dragStart = null; dragCur = null; meas = null; selected = null; anchor = null; onInfo(hint(v)); invalidate() }
 
     private class Snap(val ents: List<Ent>, val model: Model3D)
 
@@ -103,7 +110,7 @@ class CadView(ctx: Context) : View(ctx) {
         Tool.RECT -> "اسحب من ركن لركن"
         Tool.MEASURE -> "اسحب بين نقطتين لقياس المسافة"
         Tool.ERASE -> "اضغط على عنصر لمسحه"
-        Tool.WALL -> "اسحب لرسم حائط • أو اضغط على خط موجود لتحويله لحائط"
+        Tool.WALL -> "اسحب لرسم حائط • أو اضغط على نقطة واكتب الطول والاتجاه • أو اضغط على خط موجود لتحويله"
         Tool.COLUMN -> "اضغط لوضع عمود"
         Tool.DOOR -> "اضغط على حائط لوضع باب"
         Tool.WINDOW -> "اضغط على حائط لوضع شباك"
@@ -346,6 +353,7 @@ class CadView(ctx: Context) : View(ctx) {
             drawEnt(c, e)
         }
         drawModel2D(c, s)
+        anchor?.let { stroke.color = Color.YELLOW; stroke.strokeWidth = 2f / s; c.drawCircle(it.first.toFloat(), it.second.toFloat(), 8f / s, stroke) }
         val a = dragStart; val b = dragCur
         stroke.strokeWidth = 2f / s
         if (a != null && b != null) { stroke.color = Color.YELLOW; drawShape(c, a, b, s) }
@@ -428,11 +436,11 @@ class CadView(ctx: Context) : View(ctx) {
         return Wall(model.nextId++, x1, y1, x2, y2, model.wallT, model.wallH)
     }
 
-    private fun convertNearest(a: Pair<Double, Double>) {
+    private fun convertNearest(a: Pair<Double, Double>): Boolean {
         val tol = 24.0 / scale()
         val e = ents.filter { it.layer !in hidden && (it is Ln || it is Poly) }
             .minByOrNull { dist(it, a.first, a.second) }?.takeIf { dist(it, a.first, a.second) < tol }
-        if (e == null) { onInfo(hint(Tool.WALL)); return }
+        if (e == null) return false
         push()
         var n = 0
         when (e) {
@@ -446,6 +454,7 @@ class CadView(ctx: Context) : View(ctx) {
         }
         ents.remove(e)
         onInfo("تم التحويل لـ $n حائط")
+        return true
     }
 
     private fun commit() {
@@ -454,7 +463,9 @@ class CadView(ctx: Context) : View(ctx) {
         m.mapPoints(p)
         if (hypot(p[2] - p[0], p[3] - p[1]) < 8f) {
             dragStart = null; dragCur = null
-            if (tool == Tool.WALL) convertNearest(a) else onInfo(hint(tool))
+            if (tool == Tool.WALL) {
+                if (!convertNearest(a)) { anchor = a; val cb = onAskWall; if (cb != null) cb(a) else onInfo("نقطة البداية اتحددت") }
+            } else onInfo(hint(tool))
             return
         }
         val dx = b.first - a.first; val dy = b.second - a.second; val len = hypot(dx, dy)
@@ -478,14 +489,41 @@ class CadView(ctx: Context) : View(ctx) {
         val len = best.len
         val ux = (best.x2 - best.x1) / len; val uy = (best.y2 - best.y1) / len
         val along = (w.first - best.x1) * ux + (w.second - best.y1) * uy
-        val ow = min(if (door) model.doorW else model.winW, len * 0.9)
-        val pos = along.coerceIn(ow / 2, len - ow / 2)
-        val sill = if (door) 0.0 else min(model.winSill, best.h * 0.5)
-        val oh = if (door) min(model.doorH, best.h * 0.95) else max(best.h * 0.1, min(model.winH, best.h - sill - best.h * 0.05))
-        push()
-        model.ops.add(Opening(model.nextId++, best.id, pos, ow, oh, sill, door))
-        onInfo("تم وضع ${if (door) "باب" else "شباك"} • العرض = ${f(ow)} • الارتفاع = ${f(oh)}")
+        val req = OpenReq(best.id, len, best.h, along, door,
+            if (door) model.doorW else model.winW, if (door) model.doorH else model.winH, if (door) 0.0 else model.winSill)
+        val cb = onAskOpening
+        if (cb != null) cb(req) else onInfo(addOpening(best.id, along, req.w, req.h, req.sill, door))
     }
+
+    fun addOpening(wallId: Int, pos: Double, w: Double, h: Double, sill: Double, door: Boolean): String {
+        val wl = model.walls.firstOrNull { it.id == wallId } ?: return "الحائط مش موجود"
+        val len = wl.len
+        val ow = min(w, len * 0.98)
+        if (ow <= 0 || h <= 0) return "العرض والارتفاع لازم يبقوا أكبر من صفر"
+        val sl = max(0.0, sill)
+        val oh = min(h, wl.h - sl)
+        if (oh <= 0) return "ارتفاع الحافة أكبر من ارتفاع الحائط"
+        val p = pos.coerceIn(ow / 2, len - ow / 2)
+        push()
+        model.ops.add(Opening(model.nextId++, wallId, p, ow, oh, if (door) 0.0 else sl, door))
+        if (door) { model.doorW = w; model.doorH = h } else { model.winW = w; model.winH = h; model.winSill = sl }
+        invalidate()
+        return "تم وضع ${if (door) "باب" else "شباك"} • العرض = ${f(ow)} • الارتفاع = ${f(oh)}" + (if (door) "" else " • الحافة = ${f(sl)}")
+    }
+
+    fun addWallPolar(len: Double, angleDeg: Double): String {
+        val a = anchor ?: return "حدد نقطة البداية الأول"
+        if (len <= 0) return "الطول لازم يكون أكبر من صفر"
+        val rad = Math.toRadians(angleDeg)
+        val bx = a.first + len * cos(rad); val by = a.second + len * sin(rad)
+        push()
+        mkWall(a.first, a.second, bx, by)?.let { model.walls.add(it) }
+        anchor = bx to by
+        invalidate()
+        return "تم رسم حائط طوله ${f(len)} بزاوية ${String.format(Locale.US, "%.1f", angleDeg)}°"
+    }
+
+    fun clearAnchor() { anchor = null; invalidate() }
 
     fun makeRoof(): String {
         val maxH = (model.walls.map { it.h } + model.cols.map { it.h }).maxOrNull() ?: return "ارسم حوائط أو أعمدة الأول"
