@@ -7,6 +7,9 @@ import android.os.Bundle
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.*
+import android.view.View
+import android.text.InputType
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import kotlin.math.*
@@ -190,7 +193,7 @@ object Dxf {
         }
     }
 
-    fun write(ents: List<Ent>): String {
+    fun write(ents: List<Ent>, model: Model3D): String {
         val sb = StringBuilder("0\nSECTION\n2\nENTITIES\n")
         fun p(c: Int, v: Any) { sb.append(c).append('\n').append(v).append('\n') }
         for (e in ents) when (e) {
@@ -201,18 +204,35 @@ object Dxf {
                 e.pts.forEach { p(10, it.first); p(20, it.second) } }
             is Txt -> { p(0, "TEXT"); p(8, e.layer); p(10, e.x); p(20, e.y); p(40, e.h); p(1, e.s) }
         }
+        fun rect(layer: String, pts: List<Pair<Double, Double>>) {
+            if (pts.size < 3) return
+            p(0, "LWPOLYLINE"); p(8, layer); p(90, pts.size); p(70, 1)
+            pts.forEach { p(10, it.first); p(20, it.second) }
+        }
+        for (w in model.walls) rect("WALLS", wallCorners(w))
+        for (c in model.cols) { val h = c.size / 2
+            rect("COLUMNS", listOf(c.x - h to c.y - h, c.x + h to c.y - h, c.x + h to c.y + h, c.x - h to c.y + h)) }
+        for (o in model.ops) { val w = model.walls.firstOrNull { it.id == o.wallId } ?: continue
+            rect(if (o.door) "DOORS" else "WINDOWS", openingCorners(w, o)) }
+        model.roof?.let { rect("ROOF", it.pts) }
         sb.append("0\nENDSEC\n0\nEOF\n"); return sb.toString()
     }
 }
 
 class MainActivity : ComponentActivity() {
     private lateinit var cad: CadView
+    private lateinit var view3d: Cad3DView
     private lateinit var status: TextView
+    private lateinit var root2d: LinearLayout
+    private lateinit var root3d: LinearLayout
     private val toolBtns = LinkedHashMap<Tool, Button>()
 
     private val openDoc = registerForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(::openFile) }
     private val saveDoc = registerForActivityResult(ActivityResultContracts.CreateDocument("application/dxf")) { uri ->
-        uri?.let { contentResolver.openOutputStream(it)?.use { o -> o.write(Dxf.write(cad.ents).toByteArray()) }; toast("تم الحفظ") }
+        uri?.let { contentResolver.openOutputStream(it)?.use { o -> o.write(Dxf.write(cad.ents, cad.model).toByteArray()) }; toast("تم الحفظ") }
+    }
+    private val saveObj = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        uri?.let { contentResolver.openOutputStream(it)?.use { o -> o.write(view3d.toObj().toByteArray()) }; toast("تم تصدير الموديل") }
     }
 
     private fun openFile(uri: Uri) {
@@ -258,13 +278,21 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         cad = CadView(this)
+        view3d = Cad3DView(this)
         status = TextView(this).apply { setTextColor(Color.WHITE); setBackgroundColor(Color.DKGRAY); setPadding(16, 10, 16, 10); text = "جديد أو افتح ملف DXF" }
         cad.onInfo = { status.text = it }
 
-        val top = row(btn("جديد") { newDoc() }, btn("فتح") { openDoc.launch(arrayOf("*/*")) }, btn("حفظ DXF") { saveDoc.launch("drawing.dxf") })
-        val names = mapOf(Tool.PAN to "تحريك", Tool.LINE to "خط", Tool.CIRCLE to "دائرة", Tool.RECT to "مستطيل", Tool.MEASURE to "قياس", Tool.ERASE to "مسح")
-        names.forEach { (t, n) -> toolBtns[t] = btn(n) { select(t) } }
-        val tools = row(*toolBtns.values.toTypedArray())
+        val top = row(btn("جديد") { newDoc() }, btn("فتح") { openDoc.launch(arrayOf("*/*")) },
+            btn("حفظ DXF") { saveDoc.launch("drawing.dxf") }, btn("أبعاد المبنى") { settingsDialog() })
+        val n2 = linkedMapOf(Tool.PAN to "تحريك", Tool.LINE to "خط", Tool.CIRCLE to "دائرة", Tool.RECT to "مستطيل", Tool.MEASURE to "قياس", Tool.ERASE to "مسح")
+        val nb = linkedMapOf(Tool.WALL to "حائط", Tool.COLUMN to "عمود", Tool.DOOR to "باب", Tool.WINDOW to "شباك")
+        (n2 + nb).forEach { (t, n) -> toolBtns[t] = btn(n) { select(t) } }
+        val tools = row(*n2.keys.map { toolBtns[it]!! }.toTypedArray())
+        val roofBtn = btn("سقف") { status.text = cad.makeRoof() }
+        val b3d = btn("عرض 3D") { show3d() }
+        b3d.setBackgroundColor(Color.rgb(190, 150, 255))
+        val build = row(*nb.keys.map { toolBtns[it]!! }.toTypedArray(), roofBtn, b3d)
+
         val blue = Color.rgb(120, 170, 255); val grey = Color.rgb(225, 225, 225)
         val orthoBtn = btn("أورثو") {}
         orthoBtn.setOnClickListener { cad.ortho = !cad.ortho; orthoBtn.setBackgroundColor(if (cad.ortho) blue else grey); status.text = if (cad.ortho) "أورثو شغال: خط أفقي أو رأسي فقط" else "أورثو متوقف" }
@@ -272,16 +300,80 @@ class MainActivity : ComponentActivity() {
         dimsBtn.setOnClickListener { cad.showDims = !cad.showDims; dimsBtn.setBackgroundColor(if (cad.showDims) blue else grey) }
         val actions = row(btn("ملاءمة") { cad.fit() }, btn("تراجع") { cad.undo() }, btn("الطبقات") { layersDialog() }, orthoBtn, dimsBtn)
 
-        setContentView(LinearLayout(this).apply {
+        root2d = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(top, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(cad, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(status, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(tools, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(build, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(actions, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+
+        val roofToggle = btn("السقف: ظاهر") {}
+        roofToggle.setOnClickListener { view3d.showRoof = !view3d.showRoof; roofToggle.text = if (view3d.showRoof) "السقف: ظاهر" else "السقف: مخفي" }
+        val bar3 = row(btn("رجوع للرسم") { show2d() }, btn("منظر علوي") { view3d.topView() }, btn("إعادة") { view3d.reset() },
+            roofToggle, btn("تصدير OBJ") { saveObj.launch("model.obj") })
+        root3d = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; visibility = View.GONE
+            addView(bar3, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(view3d, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        }
+
+        setContentView(FrameLayout(this).apply {
+            addView(root2d, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(root3d, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        })
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (root3d.visibility == View.VISIBLE) show2d() else { isEnabled = false; onBackPressedDispatcher.onBackPressed() }
+            }
         })
         select(Tool.PAN)
         intent?.data?.let(::openFile)
+    }
+
+    private fun show3d() {
+        if (cad.model.isEmpty()) { toast("ارسم حوائط أو أعمدة الأول (أداة حائط / عمود)"); return }
+        view3d.setModel(cad.model)
+        root2d.visibility = View.GONE; root3d.visibility = View.VISIBLE
+    }
+
+    private fun show2d() { root3d.visibility = View.GONE; root2d.visibility = View.VISIBLE }
+
+    private fun settingsDialog() {
+        val mdl = cad.model
+        val fields = listOf<Triple<String, () -> Double, (Double) -> Unit>>(
+            Triple("سمك الحائط", { mdl.wallT }, { v -> mdl.wallT = v }),
+            Triple("ارتفاع الحائط", { mdl.wallH }, { v -> mdl.wallH = v }),
+            Triple("مقاس العمود", { mdl.colSize }, { v -> mdl.colSize = v }),
+            Triple("ارتفاع العمود", { mdl.colH }, { v -> mdl.colH = v }),
+            Triple("عرض الباب", { mdl.doorW }, { v -> mdl.doorW = v }),
+            Triple("ارتفاع الباب", { mdl.doorH }, { v -> mdl.doorH = v }),
+            Triple("عرض الشباك", { mdl.winW }, { v -> mdl.winW = v }),
+            Triple("ارتفاع الشباك", { mdl.winH }, { v -> mdl.winH = v }),
+            Triple("ارتفاع حافة الشباك عن الأرض", { mdl.winSill }, { v -> mdl.winSill = v }),
+            Triple("سمك السقف", { mdl.roofTh }, { v -> mdl.roofTh = v }),
+            Triple("بروز السقف عن الحوائط", { mdl.roofOver }, { v -> mdl.roofOver = v })
+        )
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 16, 32, 16) }
+        val edits = fields.map { (label, get, _) ->
+            box.addView(TextView(this).apply { text = label })
+            EditText(this).apply {
+                inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                setText(get().toString())
+            }.also { box.addView(it) }
+        }
+        fun apply(all: Boolean) {
+            fields.forEachIndexed { i, (_, _, set) -> edits[i].text.toString().toDoubleOrNull()?.takeIf { it > 0 }?.let(set) }
+            if (all) cad.applyAllSettings()
+            toast("تم الحفظ")
+        }
+        AlertDialog.Builder(this).setTitle("أبعاد المبنى (بوحدات الرسم، الافتراضي سم)")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("حفظ للجديد") { _, _ -> apply(false) }
+            .setNeutralButton("حفظ وتطبيق على الكل") { _, _ -> apply(true) }
+            .setNegativeButton("إلغاء", null).show()
     }
 
     private fun newDoc() {
