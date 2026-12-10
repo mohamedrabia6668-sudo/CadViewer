@@ -4,50 +4,177 @@ import android.app.AlertDialog
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
-import android.view.Gravity
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.*
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import kotlin.math.*
+
+class Tf(val a: Double, val b: Double, val c: Double, val d: Double, val e: Double, val f: Double) {
+    fun ap(x: Double, y: Double) = (a * x + c * y + e) to (b * x + d * y + f)
+    operator fun times(o: Tf) = Tf(a * o.a + c * o.b, b * o.a + d * o.b, a * o.c + c * o.d, b * o.c + d * o.d,
+        a * o.e + c * o.f + e, b * o.e + d * o.f + f)
+    val sc get() = hypot(a, b)
+    val det get() = a * d - b * c
+    companion object { val I = Tf(1.0, 0.0, 0.0, 1.0, 0.0, 0.0) }
+}
 
 object Dxf {
+    private class Rec(val type: String, val d: List<Pair<Int, String>>) {
+        fun s(code: Int) = d.firstOrNull { it.first == code }?.second
+        fun n(code: Int, def: Double = 0.0) = s(code)?.toDoubleOrNull() ?: def
+        fun all(code: Int) = d.filter { it.first == code }.map { it.second }
+    }
+    private class Blk(val base: Pair<Double, Double>, val recs: List<Rec>)
+
     fun parse(text: String): List<Ent> {
         val l = text.lines()
-        val pairs = (0 until l.size - 1 step 2).map { (l[it].trim().toIntOrNull() ?: -1) to l[it + 1].trim() }
-        val out = mutableListOf<Ent>()
-        var sec = ""; var i = 0
+        val pairs = ArrayList<Pair<Int, String>>()
+        var i = 0
+        while (i + 1 < l.size) { pairs.add((l[i].trim().toIntOrNull() ?: -1) to l[i + 1].trim()); i += 2 }
+        val ents = ArrayList<Rec>(); val blockRecs = ArrayList<Rec>()
+        var sec = ""; i = 0
         while (i < pairs.size) {
             val (c, v) = pairs[i]
             if (c == 0) {
                 if (v == "SECTION") { sec = pairs.getOrNull(i + 1)?.second ?: ""; i += 2; continue }
                 if (v == "ENDSEC") { sec = ""; i++; continue }
-                if (sec == "ENTITIES") {
+                if (sec == "ENTITIES" || sec == "BLOCKS") {
                     var j = i + 1
                     while (j < pairs.size && pairs[j].first != 0) j++
-                    build(v, pairs.subList(i + 1, j))?.let(out::add); i = j; continue
+                    val r = Rec(v, pairs.subList(i + 1, j))
+                    if (sec == "ENTITIES") ents.add(r) else blockRecs.add(r)
+                    i = j; continue
                 }
             }
             i++
         }
+        val blocks = HashMap<String, Blk>()
+        var name: String? = null; var base = 0.0 to 0.0; var cur = ArrayList<Rec>()
+        for (r in blockRecs) when (r.type) {
+            "BLOCK" -> { name = r.s(2); base = r.n(10) to r.n(20); cur = ArrayList() }
+            "ENDBLK" -> { name?.let { blocks[it] = Blk(base, cur) }; name = null }
+            else -> cur.add(r)
+        }
+        val out = ArrayList<Ent>()
+        conv(ents, Tf.I, "0", 0, blocks, out)
         return out
     }
 
-    private fun build(type: String, b: List<Pair<Int, String>>): Ent? {
-        fun g(code: Int) = b.firstOrNull { it.first == code }?.second?.toDoubleOrNull() ?: 0.0
-        val layer = b.firstOrNull { it.first == 8 }?.second ?: "0"
-        return when (type) {
-            "LINE" -> Ln(g(10), g(20), g(11), g(21), layer)
-            "CIRCLE" -> Circ(g(10), g(20), g(40), layer)
-            "ARC" -> Arc(g(10), g(20), g(40), g(50), g(51), layer)
-            "TEXT", "MTEXT" -> Txt(g(10), g(20), g(40).takeIf { it > 0 } ?: 2.5,
-                b.firstOrNull { it.first == 1 }?.second ?: "", layer)
-            "LWPOLYLINE" -> {
-                val pts = mutableListOf<Pair<Double, Double>>(); var x = 0.0
-                for ((c, v) in b) { if (c == 10) x = v.toDoubleOrNull() ?: 0.0; if (c == 20) pts.add(x to (v.toDoubleOrNull() ?: 0.0)) }
-                Poly(pts, (g(70).toInt() and 1) == 1, layer)
+    private fun conv(recs: List<Rec>, tf: Tf, pl: String, depth: Int, blocks: Map<String, Blk>, out: MutableList<Ent>) {
+        var i = 0
+        while (i < recs.size) {
+            val r = recs[i]
+            var layer = r.s(8) ?: "0"; if (layer == "0") layer = pl
+            when (r.type) {
+                "POLYLINE" -> {
+                    var j = i + 1; val vs = ArrayList<Triple<Double, Double, Double>>()
+                    while (j < recs.size && recs[j].type != "SEQEND") {
+                        if (recs[j].type == "VERTEX") vs.add(Triple(recs[j].n(10), recs[j].n(20), recs[j].n(42)))
+                        j++
+                    }
+                    val closed = (r.n(70).toInt() and 1) == 1
+                    if (vs.size > 1) out.add(xf(Poly(bulgePts(vs, closed), closed, layer), tf))
+                    i = j + 1; continue
+                }
+                "INSERT" -> blocks[r.s(2)]?.let { b ->
+                    if (depth < 8) {
+                        val rot = Math.toRadians(r.n(50))
+                        val t = Tf(1.0, 0.0, 0.0, 1.0, r.n(10), r.n(20)) *
+                            Tf(cos(rot), sin(rot), -sin(rot), cos(rot), 0.0, 0.0) *
+                            Tf(r.n(41, 1.0), 0.0, 0.0, r.n(42, 1.0), 0.0, 0.0) *
+                            Tf(1.0, 0.0, 0.0, 1.0, -b.base.first, -b.base.second)
+                        conv(b.recs, tf * t, layer, depth + 1, blocks, out)
+                    }
+                }
+                "DIMENSION" -> blocks[r.s(2)]?.let { b -> if (depth < 8) conv(b.recs, tf, layer, depth + 1, blocks, out) }
+                else -> single(r, layer).forEach { out.add(xf(it, tf)) }
             }
-            else -> null
+            i++
+        }
+    }
+
+    private fun single(r: Rec, layer: String): List<Ent> = when (r.type) {
+        "LINE" -> listOf(Ln(r.n(10), r.n(20), r.n(11), r.n(21), layer))
+        "CIRCLE" -> listOf(Circ(r.n(10), r.n(20), r.n(40), layer))
+        "ARC" -> listOf(Arc(r.n(10), r.n(20), r.n(40), r.n(50), r.n(51), layer))
+        "TEXT", "MTEXT" -> {
+            val s = (r.all(3) + r.all(1)).joinToString("")
+            listOf(Txt(r.n(10), r.n(20), r.n(40).takeIf { it > 0 } ?: 2.5, clean(s), layer))
+        }
+        "LWPOLYLINE" -> {
+            val v = ArrayList<Triple<Double, Double, Double>>(); var x = 0.0
+            for ((c, s) in r.d) {
+                val num = s.toDoubleOrNull() ?: 0.0
+                when (c) { 10 -> x = num; 20 -> v.add(Triple(x, num, 0.0)); 42 -> if (v.isNotEmpty()) v[v.size - 1] = v.last().copy(third = num) }
+            }
+            val closed = (r.n(70).toInt() and 1) == 1
+            if (v.size > 1) listOf(Poly(bulgePts(v, closed), closed, layer)) else emptyList()
+        }
+        "ELLIPSE" -> {
+            val cx = r.n(10); val cy = r.n(20); val mx = r.n(11); val my = r.n(21); val ra = r.n(40, 1.0)
+            val t0 = r.n(41); var sw = r.n(42, 2 * PI) - t0; if (sw <= 0) sw += 2 * PI
+            val full = abs(sw - 2 * PI) < 1e-6; val n = 72
+            val pts = (0..(if (full) n - 1 else n)).map {
+                val t = t0 + sw * it / n
+                (cx + mx * cos(t) - my * ra * sin(t)) to (cy + my * cos(t) + mx * ra * sin(t))
+            }
+            listOf(Poly(pts, full, layer))
+        }
+        "SPLINE" -> {
+            var xs = r.all(11).map { it.toDoubleOrNull() ?: 0.0 }; var ys = r.all(21).map { it.toDoubleOrNull() ?: 0.0 }
+            if (xs.isEmpty()) { xs = r.all(10).map { it.toDoubleOrNull() ?: 0.0 }; ys = r.all(20).map { it.toDoubleOrNull() ?: 0.0 } }
+            val pts = xs.zip(ys)
+            if (pts.size > 1) listOf(Poly(pts, (r.n(70).toInt() and 1) == 1, layer)) else emptyList()
+        }
+        else -> emptyList()
+    }
+
+    private fun clean(s: String) = s.replace("\\P", " ").replace(Regex("\\\\[A-Za-z][^;\\\\]*;"), "")
+        .replace("{", "").replace("}", "").replace("%%c", "Ø").replace("%%d", "°").replace("%%p", "±")
+
+    private fun bulgePts(v: List<Triple<Double, Double, Double>>, closed: Boolean): List<Pair<Double, Double>> {
+        val res = ArrayList<Pair<Double, Double>>(); val n = v.size
+        for (k in 0 until n) {
+            val p = v[k]; res.add(p.first to p.second)
+            if (k == n - 1 && !closed) break
+            val q = v[(k + 1) % n]
+            if (p.third != 0.0) res.addAll(arcPts(p.first, p.second, q.first, q.second, p.third))
+        }
+        return res
+    }
+
+    private fun arcPts(x1: Double, y1: Double, x2: Double, y2: Double, b: Double): List<Pair<Double, Double>> {
+        val dx = x2 - x1; val dy = y2 - y1; val d = hypot(dx, dy)
+        if (d < 1e-12) return emptyList()
+        val th = 4 * atan(b); val off = (d / 2) * (1 - b * b) / (2 * b)
+        val cx = (x1 + x2) / 2 + (-dy / d) * off; val cy = (y1 + y2) / 2 + (dx / d) * off
+        val r = hypot(x1 - cx, y1 - cy); val a0 = atan2(y1 - cy, x1 - cx)
+        val steps = max(2, (abs(th) / (PI / 18)).toInt())
+        return (1 until steps).map { val a = a0 + th * it / steps; (cx + r * cos(a)) to (cy + r * sin(a)) }
+    }
+
+    private fun circPts(cx: Double, cy: Double, r: Double) =
+        (0 until 64).map { val a = 2 * PI * it / 64; (cx + r * cos(a)) to (cy + r * sin(a)) }
+
+    private fun arcAll(e: Arc): List<Pair<Double, Double>> {
+        var sw = (((e.a1 - e.a0) % 360) + 360) % 360; if (sw == 0.0) sw = 360.0
+        return (0..48).map { val a = Math.toRadians(e.a0 + sw * it / 48); (e.cx + e.r * cos(a)) to (e.cy + e.r * sin(a)) }
+    }
+
+    private fun xf(e: Ent, t: Tf): Ent {
+        if (t === Tf.I) return e
+        val uni = abs(hypot(t.a, t.b) - hypot(t.c, t.d)) < 1e-9 * max(1.0, hypot(t.a, t.b)) && t.det > 0
+        return when (e) {
+            is Ln -> { val p = t.ap(e.x1, e.y1); val q = t.ap(e.x2, e.y2); Ln(p.first, p.second, q.first, q.second, e.layer) }
+            is Poly -> Poly(e.pts.map { t.ap(it.first, it.second) }, e.closed, e.layer)
+            is Txt -> { val p = t.ap(e.x, e.y); Txt(p.first, p.second, e.h * t.sc, e.s, e.layer) }
+            is Circ -> if (uni) { val p = t.ap(e.cx, e.cy); Circ(p.first, p.second, e.r * t.sc, e.layer) }
+                else xf(Poly(circPts(e.cx, e.cy, e.r), true, e.layer), t)
+            is Arc -> if (uni) { val p = t.ap(e.cx, e.cy); val rot = Math.toDegrees(atan2(t.b, t.a))
+                Arc(p.first, p.second, e.r * t.sc, e.a0 + rot, e.a1 + rot, e.layer) }
+                else xf(Poly(arcAll(e), false, e.layer), t)
         }
     }
 
@@ -69,6 +196,7 @@ object Dxf {
 class MainActivity : ComponentActivity() {
     private lateinit var cad: CadView
     private lateinit var status: TextView
+    private val toolBtns = LinkedHashMap<Tool, Button>()
 
     private val openDoc = registerForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(::openFile) }
     private val saveDoc = registerForActivityResult(ActivityResultContracts.CreateDocument("application/dxf")) { uri ->
@@ -76,46 +204,72 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openFile(uri: Uri) {
-        val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return
-        if (bytes.size > 6 && String(bytes, 0, 2) == "AC") {
-            AlertDialog.Builder(this).setTitle("ملف DWG")
-                .setMessage("الملف DWG (صيغة ثنائية مقفولة). حوّله لـ DXF بـ ODA File Converter أو LibreDWG (dwg2dxf) وافتحه هنا.")
-                .setPositiveButton("تمام", null).show()
-            return
-        }
-        cad.load(Dxf.parse(String(bytes)))
-        status.text = "تم تحميل ${cad.ents.size} عنصر"
+        status.text = "جاري التحميل..."
+        Thread {
+            val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            runOnUiThread {
+                if (bytes == null) { status.text = "تعذر فتح الملف"; return@runOnUiThread }
+                if (bytes.size > 6 && String(bytes, 0, 4) == "AC10") {
+                    status.text = "الملف DWG"
+                    AlertDialog.Builder(this).setTitle("ملف DWG")
+                        .setMessage("التطبيق لسه ميقدرش يقرا DWG مباشرة. حوّل الملف لـ DXF الأول وافتحه هنا.")
+                        .setPositiveButton("تمام", null).show()
+                } else {
+                    try {
+                        cad.load(Dxf.parse(String(bytes)))
+                        status.text = "تم تحميل ${cad.ents.size} عنصر"
+                    } catch (e: Exception) { status.text = "خطأ في قراءة الملف: ${e.message}" }
+                }
+            }
+        }.start()
     }
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
 
+    private fun btn(t: String, f: () -> Unit) = Button(this).apply {
+        text = t; textSize = 12f; isAllCaps = false; minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
+        setPadding(4, 22, 4, 22); setBackgroundColor(Color.rgb(225, 225, 225)); setTextColor(Color.BLACK)
+        setOnClickListener { f() }
+        layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { setMargins(3, 3, 3, 3) }
+    }
+
+    private fun row(vararg b: Button) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL; setBackgroundColor(Color.rgb(240, 240, 245)); b.forEach { addView(it) }
+    }
+
+    private fun select(t: Tool) {
+        cad.tool = t
+        toolBtns.forEach { (k, v) -> v.setBackgroundColor(if (k == t) Color.rgb(120, 170, 255) else Color.rgb(225, 225, 225)) }
+    }
+
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         cad = CadView(this)
-        status = TextView(this).apply { setTextColor(Color.WHITE); setBackgroundColor(Color.DKGRAY); setPadding(16, 8, 16, 8); text = "افتح ملف DXF" }
+        status = TextView(this).apply { setTextColor(Color.WHITE); setBackgroundColor(Color.DKGRAY); setPadding(16, 10, 16, 10); text = "جديد أو افتح ملف DXF" }
         cad.onInfo = { status.text = it }
 
-        val bar = LinearLayout(this)
-        fun btn(t: String, f: () -> Unit) = bar.addView(Button(this).apply { text = t; setOnClickListener { f() } })
-        btn("فتح") { openDoc.launch(arrayOf("*/*")) }
-        btn("حفظ DXF") { saveDoc.launch("drawing.dxf") }
-        btn("ملاءمة") { cad.fit() }
-        btn("تحريك") { cad.tool = Tool.PAN }
-        btn("خط") { cad.tool = Tool.LINE }
-        btn("دائرة") { cad.tool = Tool.CIRCLE }
-        btn("مستطيل") { cad.tool = Tool.RECT }
-        btn("قياس") { cad.tool = Tool.MEASURE }
-        btn("مسح") { cad.tool = Tool.ERASE }
-        btn("تراجع") { cad.undo() }
-        btn("طبقات") { layersDialog() }
-        btn("طبقة جديدة") { newLayer() }
+        val top = row(btn("جديد") { newDoc() }, btn("فتح") { openDoc.launch(arrayOf("*/*")) }, btn("حفظ DXF") { saveDoc.launch("drawing.dxf") })
+        val names = mapOf(Tool.PAN to "تحريك", Tool.LINE to "خط", Tool.CIRCLE to "دائرة", Tool.RECT to "مستطيل", Tool.MEASURE to "قياس", Tool.ERASE to "مسح")
+        names.forEach { (t, n) -> toolBtns[t] = btn(n) { select(t) } }
+        val tools = row(*toolBtns.values.toTypedArray())
+        val actions = row(btn("ملاءمة") { cad.fit() }, btn("تراجع") { cad.undo() }, btn("الطبقات") { layersDialog() }, btn("طبقة جديدة") { newLayer() })
 
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL
-            addView(HorizontalScrollView(this@MainActivity).apply { addView(bar) }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        setContentView(LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(top, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(cad, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-            addView(status, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)) }
-        setContentView(root)
+            addView(status, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(tools, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            addView(actions, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        })
+        select(Tool.PAN)
         intent?.data?.let(::openFile)
+    }
+
+    private fun newDoc() {
+        AlertDialog.Builder(this).setTitle("رسم جديد").setMessage("هيتمسح الرسم الحالي. متأكد؟")
+            .setPositiveButton("أيوه") { _, _ -> cad.load(emptyList()); cad.currentLayer = "0"; status.text = "رسم جديد" }
+            .setNegativeButton("لا", null).show()
     }
 
     private fun layersDialog() {

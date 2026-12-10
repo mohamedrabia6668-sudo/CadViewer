@@ -39,7 +39,7 @@ class CadView(ctx: Context) : View(ctx) {
 
     fun fit() {
         val pts = ents.filter { it.layer !in hidden }.flatMap { snapPoints(it) + extent(it) }
-        if (pts.isEmpty() || width == 0) { m.reset(); invalidate(); return }
+        if (pts.isEmpty() || width == 0) { m.reset(); m.postScale(1f, -1f); m.postTranslate(40f, height - 40f); invalidate(); return }
         val minX = pts.minOf { it.first }; val maxX = pts.maxOf { it.first }
         val minY = pts.minOf { it.second }; val maxY = pts.maxOf { it.second }
         val pad = 40f
